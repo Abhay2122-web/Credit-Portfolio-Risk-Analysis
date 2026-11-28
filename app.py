@@ -1,226 +1,164 @@
-"""Credit Portfolio Segmentation and Risk Pattern Analysis.
-Run: python -m streamlit run app.py
-Keep the assignment CSV as dataset.csv in this folder; this avoids repeated uploads.
-"""
-from pathlib import Path
-import warnings
-warnings.filterwarnings("ignore")
-
-import numpy as np
+"""Interactive Streamlit dashboard for Credit Portfolio Segmentation and Risk Pattern Analysis."""
 import pandas as pd
 import streamlit as st
 import matplotlib.pyplot as plt
-from sklearn.compose import ColumnTransformer
-from sklearn.preprocessing import StandardScaler, OneHotEncoder
-from sklearn.impute import SimpleImputer
-from sklearn.pipeline import Pipeline
-from sklearn.cluster import KMeans, AgglomerativeClustering, DBSCAN
-from sklearn.decomposition import PCA
-from sklearn.metrics import silhouette_score
+
+from config import DATA_PATH, DEFAULT_MAX_ROWS, DEFAULT_CLUSTERS, RANDOM_STATE
+from analysis_core import load_and_prepare_data, run_clustering
 
 st.set_page_config(page_title="Credit Portfolio Risk Dashboard", page_icon="📊", layout="wide")
 st.title("Credit Portfolio Segmentation and Risk Pattern Analysis")
-st.caption("Borrower segmentation • Historical risk patterns • Exploratory analysis")
+st.caption("Borrower segmentation • Historical default patterns • Portfolio insights")
 
-ROOT = Path(__file__).resolve().parent
-DATA_PATH = ROOT / "dataset.csv"
+with st.sidebar:
+    st.header("Analysis settings")
+    st.caption(f"Dataset: {DATA_PATH}")
+    max_rows = st.slider("Maximum rows", 1000, 50000, DEFAULT_MAX_ROWS, 1000)
+    n_clusters = st.slider("K-Means clusters", 2, 10, DEFAULT_CLUSTERS)
+    run = st.button("Run / refresh analysis", type="primary", use_container_width=True)
+    st.info("Default is excluded from clustering and used only after cluster assignment.")
 
-st.sidebar.header("Dataset")
-if DATA_PATH.exists():
-    st.sidebar.success("dataset.csv found — no upload needed")
-    uploaded = None
-else:
-    st.sidebar.warning("Place your dataset in this folder and name it dataset.csv.")
-    uploaded = st.sidebar.file_uploader("Temporary upload if needed", type=["csv"])
-
-max_rows = st.sidebar.slider("Maximum rows to analyse", 1000, 30000, 10000, 1000)
-run = st.sidebar.button("Run analysis", type="primary")
-
-if DATA_PATH.exists():
-    data_source = DATA_PATH
-elif uploaded is not None:
-    data_source = uploaded
-else:
-    st.info("Save your assignment CSV beside app.py as `dataset.csv`. Then refresh this page.")
-    st.stop()
-
-if not run:
-    st.info("Dataset is ready. Click **Run analysis** in the sidebar.")
-    st.stop()
-
-try:
-    raw = pd.read_csv(data_source, low_memory=False)
-except Exception as e:
-    st.error(f"Could not read dataset: {e}")
-    st.stop()
-
-# Normalize known column names used by loan datasets.
-aliases = {
-    "revenue": ["revenue", "annual_income", "annual income", "income"],
-    "dti_n": ["dti_n", "dti", "debt_to_income", "debt-to-income ratio"],
-    "loan_amnt": ["loan_amnt", "loan_amount", "loan amount"],
-    "fico_n": ["fico_n", "fico", "credit_score", "credit score"],
-    "experience_c": ["experience_c", "experience", "employment_length", "emp_length_years"],
-    "emp_length": ["emp_length", "employment_length", "employment length"],
-    "purpose": ["purpose", "loan_purpose", "loan purpose"],
-    "home_ownership_n": ["home_ownership_n", "home_ownership", "home ownership"],
-    "addr_state": ["addr_state", "state", "geography", "region"],
-    "issue_d": ["issue_d", "issue_date", "loan_issue_date", "loan issue date"],
-    "Default": ["Default", "default", "default_status", "default status"]
-}
-lower = {str(c).strip().lower(): c for c in raw.columns}
-rename = {}
-for target, names in aliases.items():
-    for name in names:
-        if name.lower() in lower:
-            rename[lower[name.lower()]] = target
-            break
-df = raw.rename(columns=rename).drop_duplicates().copy()
-
-required = ["revenue", "dti_n", "loan_amnt", "fico_n"]
-missing = [c for c in required if c not in df.columns]
-if missing:
-    st.error("Required columns missing: " + ", ".join(missing))
-    st.write("Available columns:", list(raw.columns))
-    st.stop()
-if "Default" not in df:
-    df["Default"] = np.nan
-
-if len(df) > max_rows:
-    df = df.sample(max_rows, random_state=42)
-df.reset_index(drop=True, inplace=True)
-
-if "issue_d" in df:
-    df["issue_year"] = pd.to_datetime(df["issue_d"], errors="coerce").dt.year
-else:
-    df["issue_year"] = np.nan
-
-numeric_candidates = ["revenue", "dti_n", "loan_amnt", "fico_n", "experience_c", "issue_year"]
-categorical_candidates = ["emp_length", "purpose", "home_ownership_n", "addr_state"]
-num_cols = [c for c in numeric_candidates if c in df and pd.to_numeric(df[c], errors="coerce").notna().any()]
-cat_cols = [c for c in categorical_candidates if c in df]
-for c in num_cols:
-    df[c] = pd.to_numeric(df[c], errors="coerce")
-    valid = df[c].dropna()
-    if not valid.empty:
-        low_q, high_q = valid.quantile([0.01, 0.99])
-        df[c] = df[c].clip(low_q, high_q)
-for c in cat_cols:
-    df[c] = df[c].fillna("Unknown").astype(str).str.strip().replace("", "Unknown")
-
-numeric_pipe = Pipeline([("imputer", SimpleImputer(strategy="median")), ("scaler", StandardScaler())])
-categorical_pipe = Pipeline([("imputer", SimpleImputer(strategy="most_frequent")),
-                             ("encoder", OneHotEncoder(handle_unknown="ignore", min_frequency=10))])
-transformers = []
-if num_cols:
-    transformers.append(("numeric", numeric_pipe, num_cols))
-if cat_cols:
-    transformers.append(("categorical", categorical_pipe, cat_cols))
-X = ColumnTransformer(transformers, remainder="drop").fit_transform(df)
-X = X.toarray().astype("float32") if hasattr(X, "toarray") else np.asarray(X, dtype="float32")
-
-with st.spinner("Cleaning, clustering, and generating charts..."):
-    labels = KMeans(n_clusters=4, random_state=42, n_init=10).fit_predict(X)
-    df["Cluster"] = labels
-    sil = silhouette_score(X, labels, sample_size=min(2000, len(df)), random_state=42)
-    coords = PCA(n_components=2, random_state=42).fit_transform(X)
-    profile = df.groupby("Cluster").agg(
-        Borrowers=("Cluster", "size"),
-        Average_Annual_Income=("revenue", "mean"),
-        Average_DTI=("dti_n", "mean"),
-        Average_Loan_Amount=("loan_amnt", "mean"),
-        Average_FICO=("fico_n", "mean")).reset_index()
-    df["Default_numeric"] = pd.to_numeric(df["Default"], errors="coerce")
-    if df["Default_numeric"].notna().any():
-        rates = df.groupby("Cluster")["Default_numeric"].mean().rename("Historical_Default_Rate")
-        profile = profile.merge(rates, on="Cluster", how="left")
-        profile["Historical_Default_Rate_Pct"] = profile["Historical_Default_Rate"] * 100
-
-st.success(f"Analysis completed for {len(df):,} borrowers.")
-c1, c2, c3, c4 = st.columns(4)
-c1.metric("Borrowers analysed", f"{len(df):,}")
-c2.metric("Average annual income", f"${df.revenue.mean():,.0f}")
-c3.metric("Average loan amount", f"${df.loan_amnt.mean():,.0f}")
-c4.metric("K-Means silhouette", f"{sil:.3f}")
-
-st.subheader("Cluster profiles")
-st.dataframe(profile, use_container_width=True)
-left, right = st.columns(2)
-with left:
-    st.subheader("PCA cluster visualization")
-    fig, ax = plt.subplots(figsize=(7, 4))
-    for cluster in sorted(np.unique(labels)):
-        mask = labels == cluster
-        ax.scatter(coords[mask, 0], coords[mask, 1], s=8, alpha=.5, label=f"Cluster {cluster}")
-    ax.set_xlabel("Principal Component 1")
-    ax.set_ylabel("Principal Component 2")
-    ax.legend()
-    st.pyplot(fig)
-    plt.close(fig)
-with right:
-    st.subheader("Historical default rate by cluster")
-    if "Historical_Default_Rate_Pct" in profile:
-        fig, ax = plt.subplots(figsize=(7, 4))
-        ax.bar(profile.Cluster.astype(str), profile.Historical_Default_Rate_Pct)
-        ax.set_xlabel("Cluster")
-        ax.set_ylabel("Observed default rate (%)")
-        st.pyplot(fig)
-        plt.close(fig)
-    else:
-        st.info("No usable Default column; default-rate chart unavailable.")
-
-st.subheader("EDA distributions")
-columns = st.columns(3)
-for holder, field, title in zip(columns, ["fico_n", "loan_amnt", "revenue"],
-                                ["FICO score", "Loan amount", "Annual income"]):
-    with holder:
-        fig, ax = plt.subplots(figsize=(5, 3))
-        df[field].dropna().hist(bins=30, ax=ax)
-        ax.set_title(title)
-        st.pyplot(fig)
-        plt.close(fig)
-
-st.subheader("Clustering algorithm comparison")
-n = min(2000, len(df))
-indices = np.random.RandomState(42).choice(len(df), n, replace=False)
-Xs = X[indices]
-hierarchical = AgglomerativeClustering(n_clusters=4, linkage="ward").fit_predict(Xs)
-reduced = PCA(n_components=min(10, Xs.shape[1]), random_state=42).fit_transform(Xs)
-dbscan = DBSCAN(eps=2.5, min_samples=10).fit_predict(reduced)
-
-def cluster_silhouette(matrix, cluster_labels):
-    cluster_labels = np.asarray(cluster_labels)
-    valid = cluster_labels != -1
-    if len(set(cluster_labels[valid])) < 2 or valid.sum() < 3:
-        return np.nan
+if "analysis" not in st.session_state:
+    st.session_state.analysis = None
+if run or st.session_state.analysis is None:
     try:
-        return silhouette_score(matrix[valid], cluster_labels[valid],
-                                sample_size=min(1000, int(valid.sum())), random_state=42)
-    except Exception:
-        return np.nan
+        with st.spinner("Preparing data and running analysis..."):
+            df, X, preprocessor, info = load_and_prepare_data(DATA_PATH, max_rows, RANDOM_STATE)
+            st.session_state.analysis = run_clustering(df, X, n_clusters, RANDOM_STATE)
+            st.session_state.info = info
+            st.session_state.settings = (max_rows, n_clusters)
+    except Exception as exc:
+        st.error(f"Analysis could not run: {exc}")
+        st.info("Place the original assignment CSV at data/dataset.csv. Check the required columns in DATA_DICTIONARY.md.")
+        st.stop()
 
-comparison = pd.DataFrame([
-    {"Algorithm": "K-Means", "Rows evaluated": len(df), "Clusters excluding noise": len(set(labels)),
-     "Noise points": 0, "Silhouette score": sil},
-    {"Algorithm": "Hierarchical (Ward)", "Rows evaluated": n, "Clusters excluding noise": len(set(hierarchical)),
-     "Noise points": 0, "Silhouette score": cluster_silhouette(Xs, hierarchical)},
-    {"Algorithm": "DBSCAN", "Rows evaluated": n, "Clusters excluding noise": len(set(dbscan) - {-1}),
-     "Noise points": int((dbscan == -1).sum()), "Silhouette score": cluster_silhouette(reduced, dbscan)}
+if st.session_state.settings != (max_rows, n_clusters):
+    st.warning("You changed the settings. Click Run / refresh analysis to apply them.")
+
+r = st.session_state.analysis
+df, profile, info = r["data"], r["profile"], st.session_state.info
+
+tabs = st.tabs([
+    "Overview & EDA", "Cluster profiles", "Default patterns",
+    "Algorithm comparison", "PCA / t-SNE / UMAP",
+    "Anomaly review", "Geography & trends", "Download results"
 ])
-st.dataframe(comparison, use_container_width=True)
 
-if "Historical_Default_Rate_Pct" in profile and profile.Historical_Default_Rate_Pct.notna().any():
-    low = profile.loc[profile.Historical_Default_Rate_Pct.idxmin()]
-    high = profile.loc[profile.Historical_Default_Rate_Pct.idxmax()]
-    st.subheader("Business observations")
-    st.write(f"Lowest observed default rate: Cluster {int(low.Cluster)} ({low.Historical_Default_Rate_Pct:.2f}%).")
-    st.write(f"Highest observed default rate: Cluster {int(high.Cluster)} ({high.Historical_Default_Rate_Pct:.2f}%).")
-    st.caption("Historical group-level patterns are exploratory and do not prove causation or justify individual loan decisions.")
+with tabs[0]:
+    st.subheader("Data preparation")
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("Rows analysed", f"{info['rows_analysed']:,}")
+    c2.metric("Duplicates removed", f"{info['duplicates_removed_before_sampling']:,}")
+    c3.metric("Encoded features", f"{info['feature_count_after_encoding']:,}")
+    c4.metric("K-Means silhouette", f"{r['metrics']['silhouette']:.3f}" if pd.notna(r["metrics"]["silhouette"]) else "N/A")
+    st.write("Numeric features:", ", ".join(info["numeric_features"]))
+    st.write("Categorical features:", ", ".join(info["categorical_features"]))
+    st.subheader("Missing values in source data")
+    missing = pd.Series(info["missing_values_before_cleaning"], name="Missing values")
+    st.dataframe(missing[missing > 0].sort_values(ascending=False).to_frame(), use_container_width=True)
+    st.subheader("Feature distributions")
+    cols = st.columns(4)
+    for col, field in zip(cols, ["revenue", "dti_n", "loan_amnt", "fico_n"]):
+        with col:
+            fig, ax = plt.subplots(figsize=(4, 3))
+            df[field].dropna().hist(bins=25, ax=ax)
+            ax.set_title(field)
+            st.pyplot(fig)
+            plt.close(fig)
+    st.subheader("Numeric summary")
+    st.dataframe(df[["revenue", "dti_n", "loan_amnt", "fico_n"]].describe().T, use_container_width=True)
 
-st.subheader("Borrower records (first 300 rows)")
-st.dataframe(df.head(300), use_container_width=True)
-st.download_button("Download analysed borrower data", df.to_csv(index=False).encode("utf-8"),
-                   file_name="borrowers_with_clusters.csv", mime="text/csv")
-st.download_button("Download cluster profiles", profile.to_csv(index=False).encode("utf-8"),
-                   file_name="cluster_profiles.csv", mime="text/csv")
-st.caption("Default is excluded from clustering features and used only after clustering for historical outcome comparison.")
+with tabs[1]:
+    st.subheader("Borrower cluster profiles")
+    st.dataframe(profile, use_container_width=True)
+    st.caption("Cluster numbers are arbitrary labels; interpret groups using their measured characteristics.")
+    fig, ax = plt.subplots(figsize=(9, 5))
+    for cluster in sorted(r["pca"]["Cluster"].unique()):
+        part = r["pca"][r["pca"]["Cluster"] == cluster]
+        ax.scatter(part["PCA1"], part["PCA2"], s=8, alpha=.45, label=f"Cluster {cluster}")
+    ax.set_xlabel("PCA 1"); ax.set_ylabel("PCA 2"); ax.legend()
+    st.pyplot(fig); plt.close(fig)
+    st.metric("Variance retained by first two PCA components", f"{r['pca_explained_variance']:.1%}")
+
+with tabs[2]:
+    st.subheader("Historical default rate by cluster")
+    if "Historical_Default_Rate_Pct" in profile.columns and profile["Historical_Default_Rate_Pct"].notna().any():
+        default_cols = [c for c in ["Cluster", "Borrowers", "Known_Status_Records",
+                        "Default_Records", "Non_Default_Records",
+                        "Unknown_Default_Records", "Historical_Default_Rate_Pct"] if c in profile.columns]
+        st.dataframe(profile[default_cols], use_container_width=True)
+        st.bar_chart(profile.set_index("Cluster")["Historical_Default_Rate_Pct"])
+        st.warning("Verify the source dataset's Default coding. The current mapping assumes 1=default and 0=non-default.")
+    else:
+        st.warning("No usable binary Default outcome was detected. Default-rate analysis is unavailable.")
+    st.caption("These are historical descriptive comparisons, not causal conclusions or individual credit decisions.")
+
+with tabs[3]:
+    st.subheader("Clustering algorithm comparison")
+    st.dataframe(r["comparison"], use_container_width=True)
+    st.markdown("""
+    - **Silhouette:** higher is generally better.
+    - **Calinski–Harabasz:** higher is generally better.
+    - **Davies–Bouldin:** lower is generally better.
+    - Hierarchical and DBSCAN comparisons use a reproducible subset for runtime control.
+    """)
+
+with tabs[4]:
+    st.subheader("PCA")
+    st.write(f"Two-component explained variance: {r['pca_explained_variance']:.1%}")
+    st.subheader("t-SNE")
+    if not r["tsne"].empty:
+        st.scatter_chart(r["tsne"], x="tSNE1", y="tSNE2", color="Cluster")
+    else:
+        st.info("Not enough records for t-SNE.")
+    st.subheader("UMAP")
+    if r["umap"] is not None:
+        st.scatter_chart(r["umap"], x="UMAP1", y="UMAP2", color="Cluster")
+    else:
+        st.info(r["umap_note"])
+
+with tabs[5]:
+    st.subheader("Potential unusual borrower profiles")
+    st.info("DBSCAN noise points are candidates for further review. They are not automatically fraud or default cases.")
+    st.dataframe(r["comparison"].loc[r["comparison"]["Algorithm"] == "DBSCAN"], use_container_width=True)
+    st.write("DBSCAN is evaluated on a subset in this implementation. Inspect the sample-level noise points in the exported anomaly records if generated.")
+
+with tabs[6]:
+    st.subheader("Geographic portfolio analysis")
+    if "addr_state" in df.columns:
+        geo = df.groupby("addr_state").agg(
+            Borrowers=("addr_state", "size"),
+            Average_Loan_Amount=("loan_amnt", "mean"),
+            Average_FICO=("fico_n", "mean")
+        ).sort_values("Borrowers", ascending=False)
+        st.dataframe(geo, use_container_width=True)
+        st.bar_chart(geo["Borrowers"])
+    else:
+        st.info("No state/geographic field was found in the dataset.")
+    st.subheader("Portfolio trend monitoring")
+    if "issue_year" in df.columns and df["issue_year"].notna().any():
+        yearly = df.groupby("issue_year").agg(
+            Borrowers=("issue_year", "size"),
+            Average_Loan_Amount=("loan_amnt", "mean"),
+            Average_Income=("revenue", "mean")
+        ).sort_index()
+        st.dataframe(yearly, use_container_width=True)
+        st.line_chart(yearly[["Borrowers", "Average_Loan_Amount"]])
+    else:
+        st.info("No usable issue date was found.")
+
+with tabs[7]:
+    st.subheader("Download analysis tables")
+    downloads = {
+        "Cleaned dataset": (df.drop(columns=["Default_numeric"], errors="ignore"), "cleaned_dataset.csv"),
+        "Borrowers with clusters": (df, "borrowers_with_clusters.csv"),
+        "Cluster profiles": (profile, "cluster_profiles.csv"),
+        "Algorithm comparison": (r["comparison"], "clustering_comparison.csv"),
+        "PCA coordinates": (r["pca"], "pca_coordinates.csv"),
+        "t-SNE coordinates": (r["tsne"], "tsne_coordinates.csv"),
+        "UMAP coordinates": (r["umap"], "umap_coordinates.csv"),
+        "Anomaly records": (df[df["Anomaly_Flag"] == True], "anomaly_records.csv"),
+    }
+    for label, (frame, filename) in downloads.items():
+        if frame is not None:
+            st.download_button(label, frame.to_csv(index=False).encode("utf-8"), filename, "text/csv")

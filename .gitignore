@@ -1,3 +1,19 @@
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.env
+.DS_Store
+data/dataset.csv
+outputs/*
+!outputs/.gitkeep
+models/*
+!models/.gitkeep
+reports/*
+!reports/.gitkeep
+visualizations/*
+!visualizations/.gitkeep
+
+# Dataset files - kept locally, not published
 dataset.csv
-dataset.csv
-dataset.csv
+updated.csv
